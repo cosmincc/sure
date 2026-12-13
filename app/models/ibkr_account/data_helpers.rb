@@ -31,6 +31,49 @@ module IbkrAccount::DataHelpers
   # valued at IBKR's mark and trade prices. The reason says which flow set it.
   BOND_OFFLINE_REASON = "ibkr_bond"
 
+  # IBKR's Listing Exchange codes, mapped to the operating MIC a security is
+  # stored under. Only the listing venue identifies a security: a trade's
+  # `exchange` is where it executed (SMART, IEX, a dark pool), never this.
+  # A code missing here resolves the row by ticker alone.
+  LISTING_EXCHANGE_MICS = {
+    "NASDAQ" => "XNAS",
+    "NYSE" => "XNYS",
+    "ARCA" => "ARCX",
+    "AMEX" => "XASE",
+    "BATS" => "BATS",
+    "TSE" => "XTSE",
+    "VENTURE" => "XTSX",
+    "AEB" => "XAMS",
+    "SBF" => "XPAR",
+    "ENEXT.BE" => "XBRU",
+    "BVL" => "XLIS",
+    "ISED" => "XDUB",
+    "EBS" => "XSWX",
+    "IBIS" => "XETR",
+    "IBIS2" => "XETR",
+    "FWB" => "XFRA",
+    "LSE" => "XLON",
+    "LSEETF" => "XLON",
+    "BVME" => "XMIL",
+    "BM" => "XMAD",
+    "VSE" => "XWBO",
+    "SFB" => "XSTO",
+    "OSE" => "XOSL",
+    "SEHK" => "XHKG",
+    "TSEJ" => "XTKS",
+    "ASX" => "XASX",
+    "SGX" => "XSES"
+  }.freeze
+
+  # The security a holding was imported on: the row IBKR's data named, even
+  # when the user has since remapped the holding to another one.
+  HELD_PROVIDER_SECURITY_ID_SQL = <<~SQL.squish.freeze
+    CASE WHEN holdings.security_locked
+      THEN COALESCE(holdings.provider_security_id, holdings.security_id)
+      ELSE holdings.security_id
+    END
+  SQL
+
   private
 
     def parse_decimal(value)
@@ -85,9 +128,75 @@ module IbkrAccount::DataHelpers
       ticker = data[:symbol].to_s.strip.upcase
       return nil if ticker.blank?
 
-      Security.find_by(ticker: ticker) || create_security_from_row(ticker)
+      mic = listing_mic(data)
+      existing_listed_security(ticker, mic, data) || create_security_from_row(ticker, mic)
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotUnique
-      Security.find_by(ticker: ticker)
+      existing_listed_security(ticker, mic, data)
+    end
+
+    def listing_mic(row)
+      LISTING_EXCHANGE_MICS[row.with_indifferent_access[:listing_exchange].to_s.strip.upcase]
+    end
+
+    # A ticker can have a row per venue, so the pick must not depend on row
+    # order. With the listing's MIC, the row on that venue; failing that, the
+    # ticker's MIC-less row, which takes the MIC (see #claim_mic_less_security).
+    # Without one: the row the account's holding is on, the MIC-less row IBKR
+    # creates, then a fixed order.
+    def existing_listed_security(ticker, mic, row)
+      if mic
+        Security.find_by_ticker_and_exchange(ticker: ticker, exchange_operating_mic: mic) ||
+          claim_mic_less_security(ticker, mic, row)
+      else
+        held_security(ticker) ||
+          Security.find_by_ticker_and_exchange(ticker: ticker, match_blank_mic: true) ||
+          Security.where("UPPER(ticker) = ?", ticker)
+            .order(:offline, Arel.sql("price_provider IS NULL"), :created_at, :id)
+            .first
+      end
+    end
+
+    # A row synced before the query reported Listing Exchange has no MIC. It
+    # takes the listing's MIC rather than gaining a twin on the venue, unless
+    # the account holds it in another currency: then it is the same symbol
+    # listed elsewhere, and this listing gets a row of its own.
+    def claim_mic_less_security(ticker, mic, row)
+      security = Security.find_by_ticker_and_exchange(ticker: ticker, match_blank_mic: true)
+      return nil unless security
+      return nil if held_in_other_currency?(security, extract_currency(row))
+
+      Security.transaction(requires_new: true) { security.update!(exchange_operating_mic: mic) }
+      security
+    end
+
+    def held_security(ticker)
+      account = @ibkr_account&.current_account
+      return nil unless account
+
+      security_id = ibkr_holdings(account)
+        .joins(Arel.sql("INNER JOIN securities ON securities.id = #{HELD_PROVIDER_SECURITY_ID_SQL}"))
+        .where("UPPER(securities.ticker) = ?", ticker)
+        .order(date: :desc, id: :asc)
+        .pick(Arel.sql(HELD_PROVIDER_SECURITY_ID_SQL))
+
+      security_id && Security.find_by(id: security_id)
+    end
+
+    def held_in_other_currency?(security, currency)
+      account = @ibkr_account&.current_account
+      return false unless account && currency
+
+      held_currency = ibkr_holdings(account)
+        .where("#{HELD_PROVIDER_SECURITY_ID_SQL} = ?", security.id)
+        .order(date: :desc, id: :asc)
+        .pick(:currency)
+      held_currency.present? && held_currency.upcase != currency
+    end
+
+    # IBKR's own holdings and those materialized from the account's trades,
+    # never another provider's.
+    def ibkr_holdings(account)
+      account.holdings.where(account_provider_id: [ @ibkr_account.account_provider&.id, nil ].uniq)
     end
 
     def trade_date_for(row)
@@ -107,8 +216,11 @@ module IbkrAccount::DataHelpers
       value.present? ? value.to_s.upcase : fallback
     end
 
-    def create_security_from_row(ticker)
-      Security.create!(ticker: ticker, name: ticker)
+    # The savepoint keeps a lost create race from aborting the import around it.
+    def create_security_from_row(ticker, mic = nil)
+      Security.transaction(requires_new: true) do
+        Security.create!(ticker: ticker, name: ticker, exchange_operating_mic: mic)
+      end
     end
 
     def bond?(row)
