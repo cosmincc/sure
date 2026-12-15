@@ -146,4 +146,52 @@ class IbkrAccount::ProcessorTest < ActiveSupport::TestCase
       IbkrAccount::Processor.new(@ibkr_account).process
     end
   end
+
+  test "an import whose balance could not be written is incomplete" do
+    processor = IbkrAccount::Processor.new(@ibkr_account)
+    processor.stubs(:process_holdings).returns(true)
+    processor.stubs(:process_activities).returns(true)
+    processor.stubs(:update_account_balance_and_anchor!).returns(stub(success?: false))
+
+    assert_equal false, processor.process
+
+    processor.stubs(:update_account_balance_and_anchor!).returns(stub(success?: true))
+    assert_equal true, processor.process
+  end
+
+  test "an item sync records an account whose activity import rejected a row" do
+    @ibkr_account.update!(raw_holdings_payload: [], raw_activities_payload: {
+      "trades" => [ {
+        "asset_category" => "STK", "symbol" => "ADSK", "conid" => "265681", "trade_id" => "2", "transaction_id" => "2a", "quantity" => "1",
+        "trade_price" => "300", "currency" => "CHF", "fx_rate_to_base" => "1", "buy_sell" => "BUY", "trade_date" => "2026-03-02"
+      } ]
+    })
+    Account::ProviderImportAdapter.any_instance.stubs(:import_trade).raises(ActiveRecord::RecordInvalid.new(Entry.new))
+    item = @ibkr_account.ibkr_item
+    item.stubs(:import_latest_ibkr_data)
+    item.stubs(:schedule_account_syncs).returns([])
+    IbkrAccount::Processor.any_instance.expects(:update_account_balance_and_anchor!).once.returns(stub(success?: true))
+    sync = item.syncs.create!
+
+    IbkrItem::Syncer.new(item).perform_sync(sync)
+
+    assert_equal [ "partial_import" ], sync.reload.sync_stats["errors"].map { |error| error["category"] }
+  end
+
+  test "an item sync reports history rows the import gave up on" do
+    @ibkr_account.update!(raw_holdings_payload: [], raw_activities_payload: {})
+    item = @ibkr_account.ibkr_item
+    item.stubs(:import_latest_ibkr_data).returns(
+      { success: true, skipped_history_rows: [ { ibkr_account_id: "U1234567", failed_rows: [ "trade 2" ] } ] }
+    )
+    item.stubs(:schedule_account_syncs).returns([])
+    IbkrAccount::Processor.any_instance.stubs(:update_account_balance_and_anchor!).returns(stub(success?: true))
+    sync = item.syncs.create!
+
+    IbkrItem::Syncer.new(item).perform_sync(sync)
+
+    errors = sync.reload.sync_stats["errors"]
+    assert_equal [ "partial_import" ], errors.map { |error| error["category"] }
+    assert_includes errors.first["message"], "trade 2"
+  end
 end
