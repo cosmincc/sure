@@ -28,6 +28,15 @@ class Transaction::CategoryProvenanceTest < ActiveSupport::TestCase
     assert_equal "bayes", provenance.source
   end
 
+  test "current when a merchant_category enrichment matches the current category" do
+    @transaction.enrich_attribute(:category_id, @income.id, source: "merchant_category")
+
+    provenance = @transaction.reload.category_provenance
+
+    assert provenance.current?
+    assert_equal "merchant_category", provenance.source
+  end
+
   test "history when the category was changed after auto-categorization" do
     @transaction.enrich_attribute(:category_id, @income.id, source: "ai")
     @transaction.update!(category: @food)

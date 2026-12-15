@@ -12,19 +12,14 @@ class Family::MerchantCategoryFiller
   MIN_SHARE = 0.8
   SELF_GRACE_PERIOD = 90.days
 
-  def initialize(family, min_examples: MIN_EXAMPLES, min_share: MIN_SHARE)
+  def initialize(family)
     @family = family
-    @min_examples = min_examples
-    @min_share = min_share
   end
 
-  # Returns how many of transaction_ids got a category.
+  # Returns how many of transaction_ids (ids or a subquery) got a category.
+  # Eligibility is checked per transaction, under its lock.
   def fill(transaction_ids)
-    targets = family.transactions.joins(:entry)
-                    .where(id: transaction_ids, category_id: nil, entries: { excluded: false })
-                    .where.not(merchant_id: nil)
-                    .where.not(kind: Transaction::UNCATEGORIZED_EXCLUDED_KINDS)
-                    .enrichable(:category_id)
+    targets = family.transactions.where(id: transaction_ids).where.not(merchant_id: nil)
     categories = dominant_categories(targets.distinct.pluck(:merchant_id))
     return 0 if categories.empty?
 
@@ -32,17 +27,17 @@ class Family::MerchantCategoryFiller
       # Rechecked under the row's lock (which reloads it), as Bayes does:
       # someone may have categorized, locked or excluded it since it was selected.
       transaction.with_lock do
-        next false unless transaction.category_id.nil? && transaction.merchant_id && categories.key?(transaction.merchant_id)
+        category_id = categories[transaction.merchant_id]
+        next false unless category_id && transaction.category_id.nil?
         next false if transaction.locked?(:category_id) || Transaction::UNCATEGORIZED_EXCLUDED_KINDS.include?(transaction.kind)
         # The entry is locked after the transaction, the order saves use.
-        next false if transaction.entry.lock!.excluded?
+        excluded = Entry.where(entryable: transaction).lock.pick(:excluded)
+        next false if excluded.nil? || excluded
 
-        filled = transaction.enrich_attribute(:category_id, categories.fetch(transaction.merchant_id), source: SOURCE)
-        next false unless filled
-
-        refresh_label_time(transaction)
-        true
+        transaction.enrich_attribute(:category_id, category_id, source: SOURCE)
       end
+    rescue ActiveRecord::RecordNotFound
+      false # deleted since it was selected
     end
   end
 
@@ -57,12 +52,12 @@ class Family::MerchantCategoryFiller
       # A tie at the top has no dominant category, whatever the share.
       next if rows.count { |_, count| count == top } > 1
 
-      [ merchant_id, category_id ] if total >= min_examples && top >= total * min_share
+      [ merchant_id, category_id ] if total >= MIN_EXAMPLES && top >= total * MIN_SHARE
     end.to_h
   end
 
   private
-    attr_reader :family, :min_examples, :min_share
+    attr_reader :family
 
     def history
       family.transactions.joins(:entry)
@@ -70,13 +65,6 @@ class Family::MerchantCategoryFiller
             .where.not(category_id: nil)
             .where.not(kind: Transaction::TRANSFER_KINDS)
             .where.not(own_label_sql)
-    end
-
-    # Enrichable reuses the enrichment row and doesn't save it when a refill
-    # writes the same value, so its time is renewed here: the grace period in
-    # own_label_sql counts from the latest fill.
-    def refresh_label_time(transaction)
-      DataEnrichment.where(enrichable: transaction, attribute_name: "category_id", source: SOURCE).touch_all
     end
 
     # The category is still this filler's recent, unlocked label.

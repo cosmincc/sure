@@ -44,25 +44,6 @@ class Family::MerchantCategoryFillerTest < ActiveSupport::TestCase
     assert_nil missing.reload.category_id
   end
 
-  test "a tie at the top is never dominant" do
-    transaction(merchant: @shop, category: @clothing)
-    transaction(merchant: @shop, category: @gifts)
-    missing = transaction(merchant: @shop)
-
-    assert_equal 0, Family::MerchantCategoryFiller.new(@family, min_share: 0.5).fill([ missing.id ])
-    assert_nil missing.reload.category_id
-  end
-
-  test "a category locked after selection is left alone and its enrichment untouched" do
-    2.times { transaction(merchant: @shop, category: @clothing) }
-    target = transaction(merchant: @shop)
-    Transaction.any_instance.stubs(:locked?).returns(true)
-    Transaction.any_instance.expects(:enrich_attribute).never
-    DataEnrichment.expects(:where).never
-
-    assert_equal 0, fill(target)
-  end
-
   test "leaves locked, categorized, excluded, transfer and merchantless transactions alone" do
     2.times { transaction(merchant: @shop, category: @clothing) }
 
@@ -73,16 +54,8 @@ class Family::MerchantCategoryFillerTest < ActiveSupport::TestCase
     merchantless = transaction
 
     assert_equal 0, fill(locked, categorized, excluded, transfer, merchantless)
-    assert_nil locked.reload.category_id
+    [ locked, excluded, transfer, merchantless ].each { |t| assert_nil t.reload.category_id }
     assert_equal @clothing, categorized.reload.category
-  end
-
-  test "a direct call skips excluded transactions too" do
-    2.times { transaction(merchant: @shop, category: @clothing) }
-    excluded = transaction(merchant: @shop, excluded: true)
-
-    assert_equal 0, fill(excluded)
-    assert_nil excluded.reload.category_id
   end
 
   test "a manual change ends its claim, so changing back makes it history" do
@@ -96,13 +69,22 @@ class Family::MerchantCategoryFillerTest < ActiveSupport::TestCase
     assert_not_includes @family.transactions.where(Transaction.category_from_sql("merchant_category")), filled
   end
 
-  test "an entry excluded after selection is left alone" do
+  test "skips a transaction or entry deleted after its batch was loaded" do
     2.times { transaction(merchant: @shop, category: @clothing) }
-    target = transaction(merchant: @shop)
-    Entry.any_instance.stubs(:lock!).returns(Struct.new(:excluded?).new(true))
 
-    assert_equal 0, fill(target)
-    assert_nil target.reload.category_id
+    [ Transaction, Entry ].each do |deleted|
+      targets = Array.new(2) { transaction(merchant: @shop) }
+      # The batch is loaded by the time the first fill is written.
+      delete_other = ->(*, payload) do
+        next unless payload[:sql].start_with?('UPDATE "transactions"')
+
+        other = Transaction.where(id: targets.map(&:id), category_id: nil)
+        deleted == Entry ? Entry.where(entryable_type: "Transaction", entryable_id: other.select(:id)).delete_all : other.delete_all
+      end
+
+      filled = ActiveSupport::Notifications.subscribed(delete_other, "sql.active_record") { fill(*targets) }
+      assert_equal 1, filled, "#{deleted} deleted"
+    end
   end
 
   test "a refill restarts the grace period of its own label" do
@@ -136,12 +118,45 @@ class Family::MerchantCategoryFillerTest < ActiveSupport::TestCase
     assert_equal @gifts, missing.reload.category
   end
 
+  test "its own labels count once the grace period is over" do
+    2.times { transaction(merchant: @shop).enrich_attribute(:category_id, @gifts.id, source: "merchant_category") }
+    missing = transaction(merchant: @shop)
+
+    travel 89.days do
+      assert_equal 0, fill(missing)
+    end
+    travel 91.days do
+      assert_equal 1, fill(missing)
+      assert_equal @gifts, missing.reload.category
+    end
+  end
+
+  test "neither learns from nor fills another family's transactions" do
+    other_family = Family.create!(name: "Other family")
+    other_account = other_family.accounts.create!(name: "Other", balance: 0, currency: "USD", accountable: Depository.new)
+    other_category = other_family.categories.create!(name: "Clothing")
+    shop = ProviderMerchant.create!(name: "Shared shop", source: "plaid")
+    2.times { create_transaction(account: other_account, merchant: shop, category: other_category) }
+    theirs = create_transaction(account: other_account, merchant: shop).transaction
+    ours = transaction(merchant: shop)
+
+    assert_equal 0, fill(ours, theirs), "their history isn't ours"
+
+    2.times { transaction(merchant: shop, category: @clothing) }
+    assert_equal 1, fill(ours, theirs)
+    assert_equal @clothing, ours.reload.category
+    assert_nil theirs.reload.category_id
+  end
+
   test "the family fills only the uncategorized transactions in scope" do
     2.times { transaction(merchant: @shop, category: @clothing) }
     missing = transaction(merchant: @shop)
     elsewhere = transaction(merchant: @shop)
+    locked = transaction(merchant: @shop).tap { |t| t.lock_attr!(:category_id) }
+    transfer = transaction(merchant: @shop, kind: "funds_movement")
+    DebugLogEntry.expects(:capture).with { |args| args[:metadata] == { requested_count: 1, filled_count: 1 } }
 
-    assert_equal 1, @family.fill_merchant_categories(@family.transactions.where(id: missing.id))
+    assert_equal 1, @family.fill_merchant_categories(@family.transactions.where(id: [ missing.id, locked.id, transfer.id ]))
     assert_equal @clothing, missing.reload.category
     assert_nil elsewhere.reload.category_id
   end

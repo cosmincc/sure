@@ -1263,6 +1263,20 @@ class Transaction::SearchTest < ActiveSupport::TestCase
     assert_not_includes result_ids, tx_d.id
   end
 
+  test "ai_status covers categories filled from the merchant" do
+    current = create_transaction(account: @checking_account, amount: 100, kind: "standard").entryable
+    current.enrich_attribute(:category_id, categories(:food_and_drink).id, source: "merchant_category")
+
+    history = create_transaction(account: @checking_account, amount: 25, kind: "standard").entryable
+    history.enrich_attribute(:category_id, categories(:income).id, source: "merchant_category")
+    history.update!(category: categories(:food_and_drink))
+
+    { "current" => current, "history" => history }.each do |status, expected|
+      search = Transaction::Search.new(@family, filters: { ai_status: [ status ] })
+      assert_equal [ expected.id ], search.transactions_scope.pluck(:id)
+    end
+  end
+
   test "ai_status history returns transactions changed after auto-categorization" do
     tx_a = create_transaction(account: @checking_account, amount: 100, kind: "standard").entryable
     tx_a.enrich_attribute(:category_id, categories(:food_and_drink).id, source: "ai")
