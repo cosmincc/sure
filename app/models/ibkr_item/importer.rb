@@ -22,6 +22,7 @@ class IbkrItem::Importer
   def import
     deadline = HISTORY_TIME_BUDGET.from_now
     @skipped_history_rows = []
+    @skipped_history_windows = []
     xml_body = ibkr_provider.download_statement
     parsed_report = IbkrItem::ReportParser.new(xml_body).parse
 
@@ -45,7 +46,8 @@ class IbkrItem::Importer
     {
       success: true,
       accounts_imported: accounts_imported,
-      skipped_history_rows: @skipped_history_rows
+      skipped_history_rows: @skipped_history_rows,
+      skipped_history_windows: @skipped_history_windows
     }
   end
 
@@ -77,12 +79,17 @@ class IbkrItem::Importer
         # IBKR answered for another range than the one asked (it ignored fd/td).
         done = from_date == oldest_available_date || data.nil? || data[:statement]["from_date"].to_s.to_date != from_date
         failed_rows = data ? import_history_rows(ibkr_account, data) : []
-        skipped = failed_rows.any? && rows_skipped?(ibkr_account, state, failed_rows)
-        if failed_rows.empty? || skipped
+        row_failures = state["row_failures"].to_i + 1
+        if failed_rows.empty? || row_failures >= MAX_HISTORY_FAILURES
+          # Rows that keep failing are given up after MAX_HISTORY_FAILURES
+          # syncs, so they don't hold back the rest of the window or the older
+          # ones, and are reported once the cursor has moved past them.
           save_history_state(ibkr_account, state.merge("from" => from_date.iso8601, "done" => done, "failures" => 0, "row_failures" => 0, "parse_failures" => 0))
-          # Reported once the cursor has moved past them for good.
-          report_skipped_history_rows(ibkr_account, state, failed_rows) if skipped
+          report_skipped_history_rows(ibkr_account, failed_rows, row_failures) if failed_rows.any?
         else
+          # Until then the account keeps the window, and the next sync fetches it again.
+          save_history_state(ibkr_account, state.merge("row_failures" => row_failures))
+          capture_history_rows(ibkr_account, failed_rows, "to retry", row_failures, level: "warn")
           complete = false
         end
         pending.shift
@@ -115,23 +122,9 @@ class IbkrItem::Importer
       error.is_a?(IbkrItem::ReportParser::ParseError)
     end
 
-    # Rows that keep failing are given up after MAX_HISTORY_FAILURES syncs, so
-    # they don't hold back the rest of the window or the older ones, and are
-    # returned with the import for the sync to report. Until then the account
-    # keeps the window, and the next sync fetches it again.
-    def rows_skipped?(ibkr_account, state, failed_rows)
-      row_failures = state["row_failures"].to_i + 1
-      skipped = row_failures >= MAX_HISTORY_FAILURES
-      return true if skipped
-
-      save_history_state(ibkr_account, state.merge("row_failures" => row_failures))
-      capture_history_rows(ibkr_account, failed_rows, "to retry", row_failures, level: "warn")
-      false
-    end
-
-    def report_skipped_history_rows(ibkr_account, state, failed_rows)
+    def report_skipped_history_rows(ibkr_account, failed_rows, row_failures)
       @skipped_history_rows << { ibkr_account_id: ibkr_account.ibkr_account_id, failed_rows: failed_rows }
-      capture_history_rows(ibkr_account, failed_rows, "skipped", state["row_failures"].to_i + 1, level: "error")
+      capture_history_rows(ibkr_account, failed_rows, "skipped", row_failures, level: "error")
     end
 
     def capture_history_rows(ibkr_account, failed_rows, outcome, row_failures, level:)
@@ -161,6 +154,7 @@ class IbkrItem::Importer
         )
         save_history_state(ibkr_account, state.merge("from" => from_date.iso8601, "done" => from_date == oldest_available_date,
                                                      "failures" => 0, "row_failures" => 0, "parse_failures" => 0))
+        @skipped_history_windows << { ibkr_account_id: ibkr_account.ibkr_account_id, from: from_date.iso8601, to: to_date.iso8601 }
       end
       false
     end

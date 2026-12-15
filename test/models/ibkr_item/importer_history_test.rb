@@ -209,9 +209,11 @@ class IbkrItem::ImporterHistoryTest < ActiveSupport::TestCase
     bad = window_xml(*WINDOW_1, trade_id: "901", nav_date: "2024-06-03").sub("<OpenPositions />", "<OpenPositions>&</OpenPositions>")
     provider = history_provider(WINDOW_1 => bad)
 
-    (IbkrItem::Importer::MAX_PARSE_FAILURES + 1).times { import(provider) }
+    results = (IbkrItem::Importer::MAX_PARSE_FAILURES + 1).times.map { import(provider) }
 
     assert_equal IbkrItem::Importer::MAX_PARSE_FAILURES, provider.calls.count(WINDOW_1)
+    assert_equal [ [ { ibkr_account_id: "U1234567", from: WINDOW_1.first.iso8601, to: WINDOW_1.last.iso8601 } ] ],
+      results.map { |result| result[:skipped_history_windows] }.reject(&:empty?)
     assert_equal 1, provider.calls.count(WINDOW_2), "older windows are fetched once it is skipped: #{provider.calls.inspect}"
   end
 

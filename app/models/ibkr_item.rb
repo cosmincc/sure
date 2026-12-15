@@ -46,11 +46,11 @@ class IbkrItem < ApplicationRecord
       next if account.pending_deletion? || account.disabled?
 
       begin
-        result = IbkrAccount::Processor.new(ibkr_account).process
-        results << { ibkr_account_id: ibkr_account.id, success: true, complete: result != false, result: result }
+        complete = IbkrAccount::Processor.new(ibkr_account).process == true
+        results << { ibkr_account_id: ibkr_account.ibkr_account_id, name: ibkr_account.name, success: true, complete: complete }
       rescue => e
         Rails.logger.error("IbkrItem #{id} - Failed to process account #{ibkr_account.id}: #{e.message}")
-        results << { ibkr_account_id: ibkr_account.id, success: false, error: e.message }
+        results << { ibkr_account_id: ibkr_account.ibkr_account_id, name: ibkr_account.name, success: false, error: e.message }
       end
     end
   end
